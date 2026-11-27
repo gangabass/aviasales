@@ -53,3 +53,14 @@ test('cron shares identical searches, skips paused and revoked users, honours le
  }finally{globalThis.fetch=original;}
 });
 
+
+test('editing validates ownership and clears stale search results',async()=>{
+ const e=await setup(),m=await add(e),url=`/api/monitors/${m.id}`;
+ e.DB.sqlite.prepare("UPDATE monitors SET best_price=12000,best_date=?,prices=?,checked_at='old' WHERE id=?").run(day(3),JSON.stringify([{date:day(3),price:12000}]),m.id);
+ assert.equal((await request(e,url,e.b,'PATCH',watch())).status,404);
+ assert.equal((await request(e,url,e.a,'PATCH',{...watch(),threshold:0})).status,400);
+ assert.equal((await request(e,url,e.a,'PATCH',{...watch(),threshold:15000})).status,200);
+ let row=e.DB.sqlite.prepare('SELECT * FROM monitors WHERE id=?').get(m.id);assert.equal(row.best_price,12000);assert.equal(row.threshold,15000);
+ assert.equal((await request(e,url,e.a,'PATCH',{...watch(),destination:'LED'})).status,200);
+ row=e.DB.sqlite.prepare('SELECT * FROM monitors WHERE id=?').get(m.id);assert.equal(row.destination,'LED');assert.equal(row.best_price,null);assert.equal(row.prices,'[]');assert.equal(row.next_check,0);
+});

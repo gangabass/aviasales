@@ -30,7 +30,8 @@ export async function checkMonitor(env,m,fetcher=fetch) {
   if (!res.ok) throw new Error(`Aviasales: HTTP ${res.status}`);
   const prices = parsePrices(await res.json(),m);
   const best = prices[0];
-  await env.DB.prepare('UPDATE monitors SET checked_at=?,next_check=?,best_price=?,best_date=?,prices=?,error=NULL WHERE id=?').bind(checkedAt,Date.now()+55000,best?.price??null,best?.date??null,JSON.stringify(prices),m.id).run();
+  const saved=await env.DB.prepare('UPDATE monitors SET checked_at=?,next_check=?,best_price=?,best_date=?,prices=?,error=NULL WHERE id=? AND origin=? AND destination=? AND date_min=? AND date_max=? AND threshold=?').bind(checkedAt,Date.now()+55000,best?.price??null,best?.date??null,JSON.stringify(prices),m.id,m.origin,m.destination,m.date_min,m.date_max,m.threshold).run();
+  if (!saved.meta.changes) return;
   const current = await env.DB.prepare('SELECT m.enabled,u.active FROM monitors m JOIN users u ON u.id=m.user_id WHERE m.id=?').bind(m.id).first();
   if (!current?.enabled || !current?.active) return;
   const match = best && best.price < m.threshold;
@@ -46,7 +47,7 @@ export async function checkMonitor(env,m,fetcher=fetch) {
   }
   if (failed) await env.DB.prepare('UPDATE monitors SET error=? WHERE id=?').bind('Цена получена, но push не доставлен. Повторим при следующей проверке.',m.id).run();
  } catch (e) {
-  await env.DB.prepare('UPDATE monitors SET checked_at=?,next_check=?,error=? WHERE id=?').bind(checkedAt,Date.now()+55000,String(e.message).slice(0,200),m.id).run();
+  await env.DB.prepare('UPDATE monitors SET checked_at=?,next_check=?,error=? WHERE id=? AND origin=? AND destination=? AND date_min=? AND date_max=? AND threshold=?').bind(checkedAt,Date.now()+55000,String(e.message).slice(0,200),m.id,m.origin,m.destination,m.date_min,m.date_max,m.threshold).run();
  }
 }
 export async function runChecks(env) {
@@ -86,9 +87,16 @@ async function api(req,env) {
   if (!m) throw new HttpError(404,'Отслеживание не найдено.');
   if (method==='DELETE') { await env.DB.prepare('DELETE FROM monitors WHERE id=? AND user_id=?').bind(m.id,user.id).run(); return json({ok:true}); }
   const data=await body(req);
-  if (typeof data.enabled !== 'boolean') throw new HttpError(400,'Укажите enabled.');
-  if (data.enabled && m.date_max < today()) throw new HttpError(400,'Даты отслеживания уже прошли. Создайте новое.');
-  await env.DB.prepare('UPDATE monitors SET enabled=?,next_check=0 WHERE id=? AND user_id=?').bind(Number(data.enabled),m.id,user.id).run();
+  if ('enabled' in data) {
+   if (typeof data.enabled !== 'boolean') throw new HttpError(400,'Укажите enabled.');
+   if (data.enabled && m.date_max < today()) throw new HttpError(400,'Даты отслеживания уже прошли. Измените даты.');
+   await env.DB.prepare('UPDATE monitors SET enabled=?,next_check=0 WHERE id=? AND user_id=?').bind(Number(data.enabled),m.id,user.id).run();
+  } else {
+   const updated=validateMonitor(data);
+   const searchChanged=updated.origin!==m.origin || updated.destination!==m.destination || updated.dateMin!==m.date_min || updated.dateMax!==m.date_max;
+   await env.DB.prepare('UPDATE monitors SET origin=?,destination=?,date_min=?,date_max=?,threshold=?,direct_only=?,next_check=0,checked_at=CASE WHEN ? THEN NULL ELSE checked_at END,best_price=CASE WHEN ? THEN NULL ELSE best_price END,best_date=CASE WHEN ? THEN NULL ELSE best_date END,prices=CASE WHEN ? THEN ? ELSE prices END,error=NULL WHERE id=? AND user_id=?').bind(updated.origin,updated.destination,updated.dateMin,updated.dateMax,updated.threshold,Number(updated.directOnly),Number(searchChanged),Number(searchChanged),Number(searchChanged),Number(searchChanged),'[]',m.id,user.id).run();
+   if (searchChanged || updated.threshold!==m.threshold) await env.DB.prepare('DELETE FROM deliveries WHERE monitor_id=?').bind(m.id).run();
+  }
   return json({ok:true});
  }
  if (path==='/api/subscriptions' && method==='POST') {
